@@ -39,6 +39,17 @@ BeforeAll {
         chmod +x $Path
     }
 
+    # Stand-in for xclip, wl-copy and wl-paste that keeps the clipboard in a file. Like the
+    # real ones, the copying programs leave a background process holding their output pipes.
+    $fakeClipboard = @(
+        'printf "%s\n" "${0##*/}" "$@" > "$FAKE_CLIP_ARGS_FILE"'
+        'if [ "$FAKE_CLIP_MODE" = "fail" ]; then echo "Error: Can''t open display: (null)" >&2; exit 1; fi'
+        'case "${0##*/} $*" in'
+        '  wl-copy*|*-in*) /bin/cat > "$FAKE_CLIP_STORE"; /bin/sleep 10 & ;;'
+        '  *) /bin/cat "$FAKE_CLIP_STORE" ;;'
+        'esac'
+    )
+
     # Accented, CJK and emoji characters (escaped to keep this file ASCII), CRLF, quotes, a tab and a backslash.
     $sampleText = "h`u{E9}llo `u{2013} `u{65E5}`u{672C}`u{8A9E} `u{1F389}`r`nline 2 with `"quotes`", a tab`tand a backslash \"
 }
@@ -297,17 +308,6 @@ Describe 'Invoke-GhApi' -Skip:$IsWindows {
 
 Describe 'Linux clipboard' -Skip:(-not $IsLinux) {
     BeforeAll {
-        # Stand-ins for xclip, wl-copy and wl-paste that keep the clipboard in a file. Like
-        # the real ones, the copying programs leave a background process holding their
-        # output pipes open.
-        $fakeClipboard = @(
-            'printf "%s\n" "${0##*/}" "$@" > "$FAKE_CLIP_ARGS_FILE"'
-            'if [ "$FAKE_CLIP_MODE" = "fail" ]; then echo "Error: Can''t open display: (null)" >&2; exit 1; fi'
-            'case "${0##*/} $*" in'
-            '  wl-copy*|*-in*) /bin/cat > "$FAKE_CLIP_STORE"; /bin/sleep 10 & ;;'
-            '  *) /bin/cat "$FAKE_CLIP_STORE" ;;'
-            'esac'
-        )
         $x11Bin = Join-Path $TestDrive 'x11-bin'
         $waylandBin = Join-Path $TestDrive 'wayland-bin'
         $emptyBin = Join-Path $TestDrive 'empty-bin'
@@ -430,5 +430,166 @@ Describe 'Linux clipboard' -Skip:(-not $IsLinux) {
             { InModuleScope GistClipboard { Read-SystemClipboard } } |
                 Should -Throw "*Could not read the clipboard with xclip (exit code 1). If the clipboard is empty*copy some text first. xclip said: Error: Can't open display*"
         }
+    }
+}
+
+# gcopy and gpaste run for real: zsh, then pwsh with the module, then stand-ins for gh and xclip.
+Describe 'zsh commands' -Skip:(-not $IsLinux -or -not (Get-Command zsh -ErrorAction SilentlyContinue)) {
+    BeforeAll {
+        $wrapper = (Resolve-Path (Join-Path $PSScriptRoot '../../zsh/gist-clipboard.zsh')).Path
+        $zshBin = Join-Path $TestDrive 'zsh-bin'
+        New-FakeProgram -Path (Join-Path $zshBin 'gh') -Lines @(
+            'if [ -n "$FAKE_GH_FAIL" ]; then /bin/cat > /dev/null; echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi'
+            'case "$*" in'
+            '  *PATCH*) /bin/cat > "$FAKE_GIST_PATCH" ;;'
+            '  *) /bin/cat "$FAKE_GIST_JSON" ;;'
+            'esac'
+        )
+        New-FakeProgram -Path (Join-Path $zshBin 'xclip') -Lines $fakeClipboard
+        $env:FAKE_GIST_JSON = Join-Path $TestDrive 'gist.json'
+        $env:FAKE_GIST_PATCH = Join-Path $TestDrive 'patch.json'
+        $env:FAKE_CLIP_ARGS_FILE = Join-Path $TestDrive 'zsh-clip-args.txt'
+        $env:FAKE_CLIP_STORE = Join-Path $TestDrive 'zsh-clipboard.txt'
+        $env:PATH = $zshBin + [IO.Path]::PathSeparator + $savedEnvironment['PATH']
+        $env:GIST_CLIPBOARD_ID = 'abc123'
+        $env:DISPLAY = ':0'
+        $env:WAYLAND_DISPLAY = $null
+
+        # Runs a zsh command line after sourcing the wrapper. -Terminal runs it inside a
+        # pseudo-terminal (util-linux script), where standard output and error are merged.
+        function Invoke-Zsh {
+            param(
+                [Parameter(Mandatory)] [string] $Command,
+                [string] $InputText,
+                [switch] $Terminal
+            )
+            $zshCommand = "source '$wrapper'; $Command"
+            $native = if ($Terminal) {
+                @{ FilePath = 'script'; ArgumentList = @('-qec', "zsh -fc `"$zshCommand`"", '/dev/null') }
+            }
+            else {
+                @{ FilePath = 'zsh'; ArgumentList = @('-fc', $zshCommand) }
+            }
+            if ($PSBoundParameters.ContainsKey('InputText')) { $native.InputText = $InputText }
+            InModuleScope GistClipboard -Parameters @{ Native = $native } { Invoke-NativeCommand @Native }
+        }
+
+        function Get-PostedText {
+            (Get-Content -Raw $env:FAKE_GIST_PATCH | ConvertFrom-Json).files.'clipboard.txt'.content
+        }
+    }
+
+    AfterAll {
+        foreach ($name in 'FAKE_GIST_JSON', 'FAKE_GIST_PATCH', 'FAKE_CLIP_ARGS_FILE', 'FAKE_CLIP_STORE', 'FAKE_GH_FAIL') {
+            [Environment]::SetEnvironmentVariable($name, $null)
+        }
+        foreach ($name in 'GIST_CLIPBOARD_ID', 'PATH', 'DISPLAY', 'WAYLAND_DISPLAY') {
+            [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
+        }
+    }
+
+    BeforeEach {
+        $env:FAKE_GH_FAIL = $null
+        ConvertTo-GistJson -Files @{ 'clipboard.txt' = $sampleText } | Set-Content -Path $env:FAKE_GIST_JSON
+        Remove-Item -Path $env:FAKE_GIST_PATCH -ErrorAction SilentlyContinue
+        Set-Content -Path $env:FAKE_CLIP_STORE -Value 'from the clipboard' -NoNewline
+    }
+
+    It 'gcopy posts piped text exactly, trailing newline included' {
+        $result = Invoke-Zsh -Command 'gcopy' -InputText "$sampleText`n"
+
+        $result.ExitCode | Should -Be 0
+        $result.StdErr | Should -BeNullOrEmpty
+        Get-PostedText | Should -BeExactly "$sampleText`n"
+    }
+
+    It 'gcopy posts <Arguments> as <Expected>' -TestCases @(
+        @{ Arguments = 'two  words'; Expected = 'two words' }
+        @{ Arguments = '-- -n text'; Expected = '-n text' }
+    ) {
+        $result = Invoke-Zsh -Command "gcopy $Arguments"
+
+        $result.ExitCode | Should -Be 0
+        Get-PostedText | Should -BeExactly $Expected
+    }
+
+    It 'gcopy in a terminal posts the system clipboard' {
+        $result = Invoke-Zsh -Command 'gcopy' -Terminal
+
+        $result.ExitCode | Should -Be 0
+        Get-PostedText | Should -BeExactly 'from the clipboard'
+    }
+
+    It 'gcopy in a terminal without a clipboard says what to do instead' {
+        $result = Invoke-Zsh -Command 'unset DISPLAY WAYLAND_DISPLAY; gcopy' -Terminal
+
+        $result.ExitCode | Should -Be 2
+        $result.StdOut | Should -BeLike '*no clipboard here*Pipe the text in, or pass it as arguments*'
+        $env:FAKE_GIST_PATCH | Should -Not -Exist
+    }
+
+    It 'gpaste copies the gist to the clipboard and, when piped, prints it exactly' {
+        $result = Invoke-Zsh -Command 'gpaste'
+
+        $result.ExitCode | Should -Be 0
+        $result.StdOut | Should -BeExactly $sampleText
+        $result.StdErr | Should -BeNullOrEmpty
+        Get-Content -Raw $env:FAKE_CLIP_STORE | Should -BeExactly $sampleText
+    }
+
+    It 'gpaste in a terminal copies the gist without printing it' {
+        $result = Invoke-Zsh -Command 'gpaste' -Terminal
+
+        $result.ExitCode | Should -Be 0
+        $result.StdOut | Should -Not -BeLike '*quotes*'
+        Get-Content -Raw $env:FAKE_CLIP_STORE | Should -BeExactly $sampleText
+    }
+
+    It 'gpaste without a clipboard prints the text, with no warning' {
+        $result = Invoke-Zsh -Command 'unset DISPLAY WAYLAND_DISPLAY; gpaste'
+
+        $result.ExitCode | Should -Be 0
+        $result.StdOut | Should -BeExactly $sampleText
+        $result.StdErr | Should -BeNullOrEmpty
+        Get-Content -Raw $env:FAKE_CLIP_STORE | Should -BeExactly 'from the clipboard'
+    }
+
+    It 'works when GIST_CLIPBOARD_ID is set but not exported' {
+        $result = Invoke-Zsh -Command 'unset GIST_CLIPBOARD_ID; GIST_CLIPBOARD_ID=abc123; gpaste'
+
+        $result.ExitCode | Should -Be 0
+        $result.StdOut | Should -BeExactly $sampleText
+    }
+
+    It 'reports a GitHub failure on one line and exits 1' {
+        $env:FAKE_GH_FAIL = '1'
+
+        $result = Invoke-Zsh -Command 'gpaste'
+
+        $result.ExitCode | Should -Be 1
+        $result.StdErr.Trim() | Should -BeLike 'gist-clipboard: gh api --method GET gists/abc123 failed with exit code 1: gh: Not Found (HTTP 404)*'
+        @($result.StdErr.Trim() -split "`n") | Should -HaveCount 1
+    }
+
+    It 'stops before starting PowerShell when <Problem>' -TestCases @(
+        @{ Problem = 'GIST_CLIPBOARD_ID is not set'; Command = 'unset GIST_CLIPBOARD_ID; gpaste'; ExitCode = 2; Message = '*Add this line to ~/.zshrc: export GIST_CLIPBOARD_ID=*' }
+        @{ Problem = 'pwsh is missing'; Command = 'PATH=/nonexistent gpaste'; ExitCode = 127; Message = '*PowerShell 7 (pwsh) was not found on PATH*' }
+        @{ Problem = 'the module is missing'; Command = 'GIST_CLIPBOARD_MODULE=/nonexistent gpaste'; ExitCode = 2; Message = '*module is not in /nonexistent*' }
+        @{ Problem = 'gpaste gets an unknown argument'; Command = 'gpaste --bogus'; ExitCode = 2; Message = "*unknown argument '--bogus'*" }
+    ) {
+        $result = Invoke-Zsh -Command $Command
+
+        $result.ExitCode | Should -Be $ExitCode
+        $result.StdErr | Should -BeLike $Message
+    }
+
+    It '<Command> prints the usage' -TestCases @(
+        @{ Command = 'gcopy --help' }
+        @{ Command = 'gpaste -h' }
+    ) {
+        $result = Invoke-Zsh -Command $Command
+
+        $result.ExitCode | Should -Be 0
+        $result.StdOut | Should -BeLike '*gcopy*post the system clipboard*gpaste -p*'
     }
 }

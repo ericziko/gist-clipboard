@@ -72,6 +72,30 @@ Where there is no usable clipboard, such as in an SSH session:
 `Set-GistClipboard -WhatIf` shows what would change without posting anything. Run
 `Get-Help Set-GistClipboard -Full` (or `Get-GistClipboard`) for the details.
 
+## zsh commands
+
+On macOS and Linux, `src/zsh/gist-clipboard.zsh` adds two zsh commands that work like
+`pbcopy` and `pbpaste`, so you never have to open PowerShell. Add these lines to
+`~/.zshrc` (no PowerShell profile needed):
+
+```zsh
+export GIST_CLIPBOARD_ID='https://gist.github.com/<you>/<gist id>'
+source <path to this repo>/src/zsh/gist-clipboard.zsh
+```
+
+| Command | What it does |
+| --- | --- |
+| `gcopy` | Posts the system clipboard to the gist. |
+| `some-command \| gcopy` | Posts piped text, exactly as piped. |
+| `gcopy some text` | Posts the arguments, joined by spaces. Put `--` before text that starts with `-`. |
+| `gpaste` | Copies the gist's text to the system clipboard. |
+| `gpaste \| some-command` | Also prints the text, for the next command. |
+| `gpaste -p` | Also prints the text to the terminal. |
+
+Where there is no clipboard, as over SSH to a Linux machine, `gpaste` prints the text,
+and `gcopy` needs the text piped in or as arguments. Each command starts PowerShell, so
+it takes about a second. `gcopy --help` shows the list above.
+
 ## Development
 
 Install the test and lint modules once:
@@ -85,8 +109,9 @@ Then, from the repository root:
 ```powershell
 Invoke-Pester -Path src/PowerShell/tests -Output Detailed
 Invoke-ScriptAnalyzer -Path src/PowerShell -Recurse
+zsh -n src/zsh/gist-clipboard.zsh
 ```
 
 Most tests replace the clipboard and GitHub with mocks. The rest run real processes
-against stand-in shell scripts: the `gh` ones are skipped on Windows, and the `xclip`
-and `wl-clipboard` ones run only on Linux.
+against stand-in shell scripts: the `gh` ones are skipped on Windows, and the
+clipboard and zsh ones run only on Linux.
