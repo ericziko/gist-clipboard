@@ -15,9 +15,9 @@ It runs on macOS, Windows and Linux.
   module makes every GitHub request through `gh`, so it stores no token of its own.
   The login needs the `gist` scope, which `gh auth login` grants by default: check with
   `gh auth status`, add it with `gh auth refresh -s gist`.
-- On Linux, `xclip` and a graphical session. PowerShell's clipboard commands use
-  `xclip` there; on macOS they use `pbcopy` and `pbpaste`, and Windows needs nothing
-  extra.
+- On Linux, a graphical session with `xclip` (X11) or `wl-clipboard` (Wayland). On
+  macOS the module uses the built-in `pbcopy` and `pbpaste`, and on Windows the Windows
+  clipboard, so they need nothing extra.
 
 ## Setup
 
@@ -87,6 +87,6 @@ Invoke-Pester -Path src/PowerShell/tests -Output Detailed
 Invoke-ScriptAnalyzer -Path src/PowerShell -Recurse
 ```
 
-The tests replace the clipboard and GitHub with mocks. The `Invoke-GhApi` tests run
-the real process handling against a stand-in `gh` shell script, so they are skipped on
-Windows.
+Most tests replace the clipboard and GitHub with mocks. The rest run real processes
+against stand-in shell scripts: the `gh` ones are skipped on Windows, and the `xclip`
+and `wl-clipboard` ones run only on Linux.

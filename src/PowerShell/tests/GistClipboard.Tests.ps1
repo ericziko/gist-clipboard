@@ -1,9 +1,13 @@
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', '', Justification = 'Pester shares BeforeAll variables with the blocks that run after it.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helpers that only touch TestDrive and the test process environment.')]
 param()
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '../GistClipboard/GistClipboard.psd1') -Force
-    $savedGistId = $env:GIST_CLIPBOARD_ID
+    $savedEnvironment = @{}
+    foreach ($name in 'GIST_CLIPBOARD_ID', 'PATH', 'DISPLAY', 'WAYLAND_DISPLAY') {
+        $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
 
     # Builds the JSON that 'gh api gists/<id>' returns, reduced to the fields the module reads.
     function ConvertTo-GistJson {
@@ -24,12 +28,25 @@ BeforeAll {
         [ordered]@{ id = 'abc123'; files = $fileObjects } | ConvertTo-Json -Depth 5
     }
 
+    # Writes an executable bash script that stands in for a real program.
+    function New-FakeProgram {
+        param(
+            [Parameter(Mandatory)] [string] $Path,
+            [Parameter(Mandatory)] [string[]] $Lines
+        )
+        $null = New-Item -ItemType Directory -Path (Split-Path $Path) -Force
+        Set-Content -Path $Path -Value (@('#!/bin/bash') + $Lines -join "`n") -NoNewline
+        chmod +x $Path
+    }
+
     # Accented, CJK and emoji characters (escaped to keep this file ASCII), CRLF, quotes, a tab and a backslash.
     $sampleText = "h`u{E9}llo `u{2013} `u{65E5}`u{672C}`u{8A9E} `u{1F389}`r`nline 2 with `"quotes`", a tab`tand a backslash \"
 }
 
 AfterAll {
-    $env:GIST_CLIPBOARD_ID = $savedGistId
+    foreach ($name in $savedEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
+    }
     Remove-Module GistClipboard -ErrorAction SilentlyContinue
 }
 
@@ -64,7 +81,7 @@ Describe 'Get-GistClipboardId' {
 Describe 'Set-GistClipboard' {
     BeforeEach {
         $env:GIST_CLIPBOARD_ID = 'abc123'
-        Mock -ModuleName GistClipboard Get-Clipboard { $sampleText }
+        Mock -ModuleName GistClipboard Read-SystemClipboard { $sampleText }
         Mock -ModuleName GistClipboard Invoke-GhApi { ConvertTo-GistJson -Files @{ 'notes.md' = 'old text' } } -ParameterFilter { $Method -ne 'PATCH' }
         Mock -ModuleName GistClipboard Invoke-GhApi { '{}' } -ParameterFilter { $Method -eq 'PATCH' }
     }
@@ -76,13 +93,13 @@ Describe 'Set-GistClipboard' {
             $Method -eq 'PATCH' -and $Endpoint -eq 'gists/abc123' -and
             ($Body | ConvertFrom-Json).files.'notes.md'.content -ceq $sampleText
         }
-        Should -Invoke Get-Clipboard -ModuleName GistClipboard -Times 1 -Exactly -ParameterFilter { $Raw }
+        Should -Invoke Read-SystemClipboard -ModuleName GistClipboard -Times 1 -Exactly
     }
 
     It 'posts -Value instead of the clipboard' {
         Set-GistClipboard -Value 'given text'
 
-        Should -Invoke Get-Clipboard -ModuleName GistClipboard -Times 0
+        Should -Invoke Read-SystemClipboard -ModuleName GistClipboard -Times 0
         Should -Invoke Invoke-GhApi -ModuleName GistClipboard -Times 1 -Exactly -ParameterFilter {
             $Method -eq 'PATCH' -and ($Body | ConvertFrom-Json).files.'notes.md'.content -ceq 'given text'
         }
@@ -101,7 +118,7 @@ Describe 'Set-GistClipboard' {
         @{ Description = 'nothing'; Clipboard = $null }
         @{ Description = 'only whitespace'; Clipboard = " `r`n`t " }
     ) {
-        Mock -ModuleName GistClipboard Get-Clipboard { $Clipboard }
+        Mock -ModuleName GistClipboard Read-SystemClipboard { $Clipboard }
 
         { Set-GistClipboard } | Should -Throw '*There is no text to post*'
         Should -Invoke Invoke-GhApi -ModuleName GistClipboard -Times 0
@@ -109,7 +126,14 @@ Describe 'Set-GistClipboard' {
 
     It 'refuses an explicitly empty -Value' {
         { Set-GistClipboard -Value '' } | Should -Throw '*There is no text to post*'
-        Should -Invoke Get-Clipboard -ModuleName GistClipboard -Times 0
+        Should -Invoke Read-SystemClipboard -ModuleName GistClipboard -Times 0
+    }
+
+    It 'stops with the clipboard''s error when it cannot be read' {
+        Mock -ModuleName GistClipboard Read-SystemClipboard { throw 'There is no graphical session' }
+
+        { Set-GistClipboard } | Should -Throw '*There is no graphical session*'
+        Should -Invoke Invoke-GhApi -ModuleName GistClipboard -Times 0
     }
 
     It 'refuses a gist with more than one file' {
@@ -131,7 +155,7 @@ Describe 'Set-GistClipboard' {
         $env:GIST_CLIPBOARD_ID = $null
 
         { Set-GistClipboard } | Should -Throw '*GIST_CLIPBOARD_ID*'
-        Should -Invoke Get-Clipboard -ModuleName GistClipboard -Times 0
+        Should -Invoke Read-SystemClipboard -ModuleName GistClipboard -Times 0
         Should -Invoke Invoke-GhApi -ModuleName GistClipboard -Times 0
     }
 }
@@ -140,8 +164,7 @@ Describe 'Get-GistClipboard' {
     BeforeEach {
         $env:GIST_CLIPBOARD_ID = 'abc123'
         $clipboard = @{ Text = 'stale clipboard text' }
-        Mock -ModuleName GistClipboard Set-Clipboard { $clipboard.Text = $Value -join '' }
-        Mock -ModuleName GistClipboard Get-Clipboard { $clipboard.Text }
+        Mock -ModuleName GistClipboard Write-SystemClipboard { $clipboard.Text = $Text }
         Mock -ModuleName GistClipboard Invoke-GhApi { ConvertTo-GistJson -Files @{ 'clipboard.txt' = $sampleText } }
     }
 
@@ -170,63 +193,52 @@ Describe 'Get-GistClipboard' {
         $clipboard.Text | Should -BeExactly 'the whole file'
     }
 
-    It 'accepts a clipboard that changed the line endings' {
-        Mock -ModuleName GistClipboard Set-Clipboard { $clipboard.Text = ($Value -join '') -replace '\r?\n', "`r`n" }
-        Mock -ModuleName GistClipboard Invoke-GhApi { ConvertTo-GistJson -Files @{ 'clipboard.txt' = "one`ntwo`n" } }
+    It 'reports an error, with the reason, when the clipboard cannot be written' {
+        Mock -ModuleName GistClipboard Write-SystemClipboard { throw 'There is no graphical session' }
 
-        { Get-GistClipboard -ErrorAction Stop } | Should -Not -Throw
-    }
-
-    It 'reports an error when the text did not reach the clipboard' {
-        Mock -ModuleName GistClipboard Set-Clipboard { }
-
-        { Get-GistClipboard -ErrorAction Stop } | Should -Throw '*Could not put the gist''s text on the system clipboard*-PassThru*'
+        { Get-GistClipboard -ErrorAction Stop } |
+            Should -Throw '*Could not put the gist''s text on the system clipboard. There is no graphical session*-PassThru*'
     }
 
     It 'warns instead, and still outputs the text, with -PassThru' {
-        Mock -ModuleName GistClipboard Set-Clipboard { }
+        Mock -ModuleName GistClipboard Write-SystemClipboard { throw 'There is no graphical session' }
 
         $output = Get-GistClipboard -PassThru -ErrorAction Stop -WarningVariable warnings -WarningAction SilentlyContinue
 
         $output | Should -BeExactly $sampleText
         $warnings | Should -HaveCount 1
-        "$($warnings[0])" | Should -BeLike '*Could not put the gist''s text on the system clipboard*'
+        "$($warnings[0])" | Should -BeLike '*Could not put the gist''s text on the system clipboard. There is no graphical session*'
     }
 
     It 'refuses a gist with more than one file and leaves the clipboard alone' {
         Mock -ModuleName GistClipboard Invoke-GhApi { ConvertTo-GistJson -Files ([ordered]@{ 'a.txt' = 'a'; 'b.txt' = 'b' }) }
 
         { Get-GistClipboard } | Should -Throw '*exactly one file*'
-        Should -Invoke Set-Clipboard -ModuleName GistClipboard -Times 0
+        Should -Invoke Write-SystemClipboard -ModuleName GistClipboard -Times 0
     }
 }
 
-# These run the real process plumbing against a stand-in 'gh' shell script.
+# The tests below run real processes against stand-in bash scripts.
+
 Describe 'Invoke-GhApi' -Skip:$IsWindows {
     BeforeAll {
-        $savedPath = $env:PATH
-        $binDir = Join-Path $TestDrive 'bin'
-        $null = New-Item -ItemType Directory -Path $binDir
-        $fakeGh = Join-Path $binDir 'gh'
+        $binDir = Join-Path $TestDrive 'gh-bin'
         $argsFile = Join-Path $TestDrive 'gh-args.txt'
-        $fakeGhSource = @(
-            '#!/bin/bash'
+        New-FakeProgram -Path (Join-Path $binDir 'gh') -Lines @(
             'printf "%s\n" "$@" > "$FAKE_GH_ARGS_FILE"'
             'case "$FAKE_GH_MODE" in'
-            '  echo) cat ;;'
-            '  fail) cat > /dev/null; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;'
+            '  echo) /bin/cat ;;'
+            '  fail) /bin/cat > /dev/null; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;'
             '  early) echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4 ;;'
             '  flood) head -c 300000 /dev/zero | tr "\0" "e" >&2; head -c 3000000 /dev/zero | tr "\0" "o" ;;'
             'esac'
-        ) -join "`n"
-        Set-Content -Path $fakeGh -Value $fakeGhSource -NoNewline
-        chmod +x $fakeGh
+        )
         $env:FAKE_GH_ARGS_FILE = $argsFile
-        $env:PATH = $binDir + [IO.Path]::PathSeparator + $savedPath
+        $env:PATH = $binDir + [IO.Path]::PathSeparator + $savedEnvironment['PATH']
     }
 
     AfterAll {
-        $env:PATH = $savedPath
+        $env:PATH = $savedEnvironment['PATH']
         $env:FAKE_GH_ARGS_FILE = $null
         $env:FAKE_GH_MODE = $null
     }
@@ -278,7 +290,145 @@ Describe 'Invoke-GhApi' -Skip:$IsWindows {
                 Should -Throw '*GitHub CLI (gh) was not found on PATH*'
         }
         finally {
-            $env:PATH = $binDir + [IO.Path]::PathSeparator + $savedPath
+            $env:PATH = $binDir + [IO.Path]::PathSeparator + $savedEnvironment['PATH']
+        }
+    }
+}
+
+Describe 'Linux clipboard' -Skip:(-not $IsLinux) {
+    BeforeAll {
+        # Stand-ins for xclip, wl-copy and wl-paste that keep the clipboard in a file. Like
+        # the real ones, the copying programs leave a background process holding their
+        # output pipes open.
+        $fakeClipboard = @(
+            'printf "%s\n" "${0##*/}" "$@" > "$FAKE_CLIP_ARGS_FILE"'
+            'if [ "$FAKE_CLIP_MODE" = "fail" ]; then echo "Error: Can''t open display: (null)" >&2; exit 1; fi'
+            'case "${0##*/} $*" in'
+            '  wl-copy*|*-in*) /bin/cat > "$FAKE_CLIP_STORE"; /bin/sleep 10 & ;;'
+            '  *) /bin/cat "$FAKE_CLIP_STORE" ;;'
+            'esac'
+        )
+        $x11Bin = Join-Path $TestDrive 'x11-bin'
+        $waylandBin = Join-Path $TestDrive 'wayland-bin'
+        $emptyBin = Join-Path $TestDrive 'empty-bin'
+        $null = New-Item -ItemType Directory -Path $emptyBin
+        New-FakeProgram -Path (Join-Path $x11Bin 'xclip') -Lines $fakeClipboard
+        New-FakeProgram -Path (Join-Path $waylandBin 'wl-copy') -Lines $fakeClipboard
+        New-FakeProgram -Path (Join-Path $waylandBin 'wl-paste') -Lines $fakeClipboard
+        $clipArgsFile = Join-Path $TestDrive 'clip-args.txt'
+        $env:FAKE_CLIP_ARGS_FILE = $clipArgsFile
+        $env:FAKE_CLIP_STORE = Join-Path $TestDrive 'clipboard.txt'
+
+        function Set-Session {
+            param([string] $Display, [string] $WaylandDisplay, [string[]] $Path)
+            $env:DISPLAY = $Display
+            $env:WAYLAND_DISPLAY = $WaylandDisplay
+            $env:PATH = $Path -join [IO.Path]::PathSeparator
+        }
+    }
+
+    AfterAll {
+        foreach ($name in 'PATH', 'DISPLAY', 'WAYLAND_DISPLAY') {
+            [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
+        }
+        $env:FAKE_CLIP_ARGS_FILE = $null
+        $env:FAKE_CLIP_STORE = $null
+        $env:FAKE_CLIP_MODE = $null
+    }
+
+    BeforeEach {
+        $env:FAKE_CLIP_MODE = $null
+        Set-Content -Path $env:FAKE_CLIP_STORE -Value 'previous clipboard' -NoNewline
+    }
+
+    Context 'choosing the program' {
+        It 'uses xclip in an X11 session' {
+            Set-Session -Display ':0' -Path $x11Bin
+
+            $tool = InModuleScope GistClipboard { Resolve-ClipboardTool }
+
+            $tool.Name | Should -Be 'xclip'
+            $tool.CopyArguments | Should -Be @('-selection', 'clipboard', '-in')
+            $tool.PasteArguments | Should -Be @('-selection', 'clipboard', '-out')
+        }
+
+        It 'prefers wl-clipboard in a Wayland session' {
+            Set-Session -Display ':0' -WaylandDisplay 'wayland-0' -Path $waylandBin, $x11Bin
+
+            (InModuleScope GistClipboard { Resolve-ClipboardTool }).Name | Should -Be 'wl-clipboard'
+        }
+
+        It 'falls back to xclip under Wayland without wl-clipboard' {
+            Set-Session -Display ':0' -WaylandDisplay 'wayland-0' -Path $x11Bin
+
+            (InModuleScope GistClipboard { Resolve-ClipboardTool }).Name | Should -Be 'xclip'
+        }
+
+        It 'asks for <Wanted> when no clipboard program is installed' -TestCases @(
+            @{ Display = ':0'; WaylandDisplay = $null; Wanted = 'xclip (for X11)' }
+            @{ Display = $null; WaylandDisplay = 'wayland-0'; Wanted = 'wl-clipboard (for Wayland)' }
+            @{ Display = ':0'; WaylandDisplay = 'wayland-0'; Wanted = 'wl-clipboard (for Wayland) or xclip (for X11)' }
+        ) {
+            Set-Session -Display $Display -WaylandDisplay $WaylandDisplay -Path $emptyBin
+
+            { InModuleScope GistClipboard { Resolve-ClipboardTool } } |
+                Should -Throw "*No clipboard program was found. Install $Wanted.*"
+        }
+
+        It 'reports that there is no graphical session' {
+            Set-Session -Path $x11Bin, $waylandBin
+
+            { InModuleScope GistClipboard { Resolve-ClipboardTool } } |
+                Should -Throw '*no graphical session*Set-GistClipboard -Value and Get-GistClipboard -PassThru*'
+        }
+    }
+
+    Context 'reading and writing' {
+        It 'round-trips text through xclip unchanged, as UTF-8' {
+            Set-Session -Display ':0' -Path $x11Bin
+
+            InModuleScope GistClipboard -Parameters @{ Text = $sampleText } { Write-SystemClipboard -Text $Text }
+            $result = InModuleScope GistClipboard { Read-SystemClipboard }
+
+            $result | Should -BeExactly $sampleText
+            Get-Content $clipArgsFile | Should -Be @('xclip', '-selection', 'clipboard', '-out')
+        }
+
+        It 'round-trips text through wl-copy and wl-paste --no-newline' {
+            Set-Session -WaylandDisplay 'wayland-0' -Path $waylandBin
+
+            InModuleScope GistClipboard -Parameters @{ Text = $sampleText } { Write-SystemClipboard -Text $Text }
+            $result = InModuleScope GistClipboard { Read-SystemClipboard }
+
+            $result | Should -BeExactly $sampleText
+            Get-Content $clipArgsFile | Should -Be @('wl-paste', '--no-newline')
+        }
+
+        It 'does not wait for the background process that serves the clipboard' {
+            Set-Session -Display ':0' -Path $x11Bin
+
+            $elapsed = Measure-Command {
+                InModuleScope GistClipboard { Write-SystemClipboard -Text 'quick' }
+            }
+
+            $elapsed.TotalSeconds | Should -BeLessThan 5
+            Get-Content -Raw $env:FAKE_CLIP_STORE | Should -BeExactly 'quick'
+        }
+
+        It 'reports the program''s error when writing fails' {
+            Set-Session -Display ':0' -Path $x11Bin
+            $env:FAKE_CLIP_MODE = 'fail'
+
+            { InModuleScope GistClipboard { Write-SystemClipboard -Text 'text' } } |
+                Should -Throw "*Could not write the clipboard with xclip (exit code 1). xclip said: Error: Can't open display*"
+        }
+
+        It 'reports the program''s error when reading fails' {
+            Set-Session -Display ':0' -Path $x11Bin
+            $env:FAKE_CLIP_MODE = 'fail'
+
+            { InModuleScope GistClipboard { Read-SystemClipboard } } |
+                Should -Throw "*Could not read the clipboard with xclip (exit code 1). If the clipboard is empty*copy some text first. xclip said: Error: Can't open display*"
         }
     }
 }

@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 # Name of the environment variable that holds the gist ID (or the gist's URL).
 $script:GistIdVariable = 'GIST_CLIPBOARD_ID'
 
-$script:ClipboardHint = 'On Linux, Get-Clipboard and Set-Clipboard need xclip and a graphical session (DISPLAY must be set).'
+$script:NoClipboardHint = 'Set-GistClipboard -Value and Get-GistClipboard -PassThru work without a clipboard.'
 
 function Get-GistClipboardId {
     # Reads the gist ID from the environment. Accepts a bare ID or any gist URL whose last
@@ -25,10 +25,98 @@ function Get-GistClipboardId {
     return $id
 }
 
+function Invoke-NativeCommand {
+    # Runs a program with UTF-8 on every stream and returns its exit code and output.
+    # PowerShell's own native-command pipeline is avoided because it decodes output with
+    # the console code page on Windows and splits it into lines.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $FilePath,
+
+        [string[]] $ArgumentList = @(),
+
+        # Text sent on standard input. Without it, standard input is closed at once.
+        [string] $InputText,
+
+        # Extra environment variables for the program.
+        [hashtable] $Environment = @{},
+
+        # The program leaves a background process that keeps its output pipes open, as
+        # xclip and wl-copy do to serve the clipboard. Its standard output is then not
+        # read, and its error output is read only after a failure.
+        [switch] $LeavesBackgroundProcess
+    )
+
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($FilePath)
+    foreach ($argument in $ArgumentList) {
+        $startInfo.ArgumentList.Add($argument)
+    }
+    foreach ($name in $Environment.Keys) {
+        $startInfo.Environment[$name] = $Environment[$name]
+    }
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardInputEncoding = $utf8
+    $startInfo.StandardOutputEncoding = $utf8
+    $startInfo.StandardErrorEncoding = $utf8
+
+    Write-Verbose "Running $FilePath $($ArgumentList -join ' ')"
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        # Read the output streams while writing, so a full pipe buffer cannot deadlock.
+        $stdoutTask = $null
+        $stderrTask = $null
+        if (-not $LeavesBackgroundProcess) {
+            $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+            $stderrTask = $process.StandardError.ReadToEndAsync()
+        }
+        try {
+            if ($PSBoundParameters.ContainsKey('InputText')) {
+                $process.StandardInput.Write($InputText)
+            }
+            $process.StandardInput.Close()
+        }
+        catch [System.IO.IOException] {
+            # The program exited before reading its input. Its exit code and error output,
+            # returned below, explain why.
+            Write-Verbose "$FilePath closed its input early: $($_.Exception.Message)"
+        }
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+
+        $stdout = ''
+        $stderr = ''
+        if ($LeavesBackgroundProcess) {
+            if ($exitCode -ne 0) {
+                # A failed program usually exits before starting its background process,
+                # so its error output ends with it; don't wait long if it does not.
+                $stderrTask = $process.StandardError.ReadToEndAsync()
+                if ($stderrTask.Wait(2000)) { $stderr = $stderrTask.Result }
+            }
+        }
+        else {
+            $stdout = $stdoutTask.GetAwaiter().GetResult()
+            $stderr = $stderrTask.GetAwaiter().GetResult()
+        }
+    }
+    finally {
+        $process.Dispose()
+    }
+
+    [pscustomobject]@{
+        ExitCode = $exitCode
+        StdOut   = $stdout
+        StdErr   = $stderr
+    }
+}
+
 function Invoke-GhApi {
-    # Runs 'gh api' and returns its standard output as a string. The process is started
-    # directly, with UTF-8 on every stream, because PowerShell's native-command pipeline
-    # decodes output with the console code page on Windows and splits it into lines.
+    # Runs 'gh api' and returns its standard output as a string.
     [CmdletBinding()]
     [OutputType([string])]
     param(
@@ -47,61 +135,140 @@ function Invoke-GhApi {
         throw "The GitHub CLI (gh) was not found on PATH. Install it from https://cli.github.com, then run 'gh auth login'."
     }
 
-    $utf8 = [System.Text.UTF8Encoding]::new($false)
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($gh.Source)
-    foreach ($argument in @('api', '--method', $Method, $Endpoint)) {
-        $startInfo.ArgumentList.Add($argument)
+    $arguments = @('api', '--method', $Method, $Endpoint)
+    $native = @{ FilePath = $gh.Source }
+    if ($PSBoundParameters.ContainsKey('Body')) {
+        $arguments += @('--input', '-')
+        $native.InputText = $Body
     }
-    $hasBody = $PSBoundParameters.ContainsKey('Body')
-    if ($hasBody) {
-        $startInfo.ArgumentList.Add('--input')
-        $startInfo.ArgumentList.Add('-')
-    }
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $startInfo.RedirectStandardInput = $true
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $startInfo.StandardInputEncoding = $utf8
-    $startInfo.StandardOutputEncoding = $utf8
-    $startInfo.StandardErrorEncoding = $utf8
+    $result = Invoke-NativeCommand @native -ArgumentList $arguments
 
-    Write-Verbose "gh api --method $Method $Endpoint"
-    $process = [System.Diagnostics.Process]::Start($startInfo)
-    try {
-        # Read both streams while writing, so a full pipe buffer on either side cannot deadlock.
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-        try {
-            if ($hasBody) {
-                $process.StandardInput.Write($Body)
-            }
-            $process.StandardInput.Close()
-        }
-        catch [System.IO.IOException] {
-            # gh exited before reading its input (for example, when it is not logged in).
-            # Its exit code and error output, checked below, explain why.
-            Write-Verbose "gh closed its input early: $($_.Exception.Message)"
-        }
-        $process.WaitForExit()
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        $exitCode = $process.ExitCode
-    }
-    finally {
-        $process.Dispose()
-    }
-
-    if ($exitCode -ne 0) {
-        $detail = $stderr.Trim()
-        if (-not $detail) { $detail = $stdout.Trim() }
-        $message = "gh api --method $Method $Endpoint failed with exit code ${exitCode}: $detail"
+    if ($result.ExitCode -ne 0) {
+        $detail = $result.StdErr.Trim()
+        if (-not $detail) { $detail = $result.StdOut.Trim() }
+        $message = "gh api --method $Method $Endpoint failed with exit code $($result.ExitCode): $detail"
         if ($detail -match 'HTTP 404') {
             $message += " Check that $($script:GistIdVariable) names an existing gist and that 'gh auth status' shows the account that owns it."
         }
         throw $message
     }
-    return $stdout
+    return $result.StdOut
+}
+
+function Find-Program {
+    # Returns the full path of a program on PATH, or $null.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $command = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+    return $null
+}
+
+function Resolve-ClipboardTool {
+    # Picks the programs that read and write the clipboard on macOS and Linux. PowerShell's
+    # Get-Clipboard and Set-Clipboard are not used there: once one of these programs fails
+    # (no display, or xclip reading an empty clipboard), they switch for the rest of the
+    # session to a clipboard private to the PowerShell process, without reporting it.
+    [CmdletBinding()]
+    param()
+
+    if ($IsMacOS) {
+        # pbcopy and pbpaste choose their encoding from the locale.
+        return [pscustomobject]@{
+            Name           = 'pbcopy/pbpaste'
+            CopyPath       = Find-Program 'pbcopy'
+            CopyArguments  = @()
+            PastePath      = Find-Program 'pbpaste'
+            PasteArguments = @()
+            Environment    = @{ LC_ALL = 'en_US.UTF-8' }
+        }
+    }
+
+    $wayland = -not [string]::IsNullOrEmpty($env:WAYLAND_DISPLAY)
+    $x11 = -not [string]::IsNullOrEmpty($env:DISPLAY)
+    if (-not $wayland -and -not $x11) {
+        throw "There is no graphical session (neither DISPLAY nor WAYLAND_DISPLAY is set), so there is no clipboard to use. $($script:NoClipboardHint)"
+    }
+
+    if ($wayland) {
+        $wlCopy = Find-Program 'wl-copy'
+        $wlPaste = Find-Program 'wl-paste'
+        if ($wlCopy -and $wlPaste) {
+            return [pscustomobject]@{
+                Name           = 'wl-clipboard'
+                CopyPath       = $wlCopy
+                CopyArguments  = @()
+                PastePath      = $wlPaste
+                PasteArguments = @('--no-newline')
+                Environment    = @{}
+            }
+        }
+    }
+
+    if ($x11) {
+        $xclip = Find-Program 'xclip'
+        if ($xclip) {
+            return [pscustomobject]@{
+                Name           = 'xclip'
+                CopyPath       = $xclip
+                CopyArguments  = @('-selection', 'clipboard', '-in')
+                PastePath      = $xclip
+                PasteArguments = @('-selection', 'clipboard', '-out')
+                Environment    = @{}
+            }
+        }
+    }
+
+    $wanted = @(
+        if ($wayland) { 'wl-clipboard (for Wayland)' }
+        if ($x11) { 'xclip (for X11)' }
+    ) -join ' or '
+    throw "No clipboard program was found. Install $wanted. $($script:NoClipboardHint)"
+}
+
+function Read-SystemClipboard {
+    # Returns the text on the system clipboard, exactly as it is there.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    if ($IsWindows) {
+        # Uses the Windows clipboard API directly.
+        return Get-Clipboard -Raw
+    }
+
+    $tool = Resolve-ClipboardTool
+    $result = Invoke-NativeCommand -FilePath $tool.PastePath -ArgumentList $tool.PasteArguments -Environment $tool.Environment
+    if ($result.ExitCode -ne 0) {
+        throw "Could not read the clipboard with $($tool.Name) (exit code $($result.ExitCode)). If the clipboard is empty or holds no text, copy some text first. $($tool.Name) said: $($result.StdErr.Trim())"
+    }
+    return $result.StdOut
+}
+
+function Write-SystemClipboard {
+    # Puts text on the system clipboard, or throws an error that says why it could not.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Text
+    )
+
+    if ($IsWindows) {
+        Set-Clipboard -Value $Text
+        return
+    }
+
+    $tool = Resolve-ClipboardTool
+    $result = Invoke-NativeCommand -FilePath $tool.CopyPath -ArgumentList $tool.CopyArguments -Environment $tool.Environment -InputText $Text -LeavesBackgroundProcess
+    if ($result.ExitCode -ne 0) {
+        throw "Could not write the clipboard with $($tool.Name) (exit code $($result.ExitCode)). $($tool.Name) said: $($result.StdErr.Trim())"
+    }
 }
 
 function Get-GistFile {
@@ -176,10 +343,10 @@ function Set-GistClipboard {
             $text = $lines -join [Environment]::NewLine
         }
         else {
-            $text = Get-Clipboard -Raw
+            $text = Read-SystemClipboard
         }
         if ([string]::IsNullOrWhiteSpace($text)) {
-            throw "There is no text to post: the clipboard is empty or blank, and GitHub does not accept a blank gist file. $($script:ClipboardHint)"
+            throw 'There is no text to post: it is empty or blank, and GitHub does not accept a blank gist file.'
         }
 
         $file = Get-GistFile -GistId $gistId
@@ -200,8 +367,10 @@ function Get-GistClipboard {
 
     .DESCRIPTION
     Reads the only file in the gist named by the GIST_CLIPBOARD_ID environment variable
-    and puts its text on the system clipboard, then reads the clipboard back to make sure
-    the text arrived.
+    and puts its text on the system clipboard.
+
+    On Linux this needs a graphical session and xclip (X11) or wl-clipboard (Wayland); on
+    macOS it uses pbcopy, and on Windows the Windows clipboard.
 
     .PARAMETER PassThru
     Also writes the text to the pipeline. Use it where there is no usable clipboard, such
@@ -237,24 +406,18 @@ function Get-GistClipboard {
         $text = $file.content
     }
 
-    Set-Clipboard -Value $text
-
-    # Set-Clipboard reports no failure when there is no clipboard to write to, so compare
-    # what is there now. Line endings and trailing whitespace may legitimately differ.
-    $readBack = Get-Clipboard -Raw
-    $expected = ($text -replace '\r\n', "`n").TrimEnd()
-    $actual = ("$readBack" -replace '\r\n', "`n").TrimEnd()
-    if ($actual -ne $expected) {
-        $message = "Could not put the gist's text on the system clipboard. $($script:ClipboardHint)"
+    try {
+        Write-SystemClipboard -Text $text
+        Write-Verbose "Copied $($text.Length) characters from gist $gistId ($($file.filename)) to the clipboard."
+    }
+    catch {
+        $message = "Could not put the gist's text on the system clipboard. $($_.Exception.Message)"
         if ($PassThru) {
             Write-Warning $message
         }
         else {
             Write-Error -Message "$message Use -PassThru to get the text as output instead." -Category WriteError
         }
-    }
-    else {
-        Write-Verbose "Copied $($text.Length) characters from gist $gistId ($($file.filename)) to the clipboard."
     }
 
     if ($PassThru) {
