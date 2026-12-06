@@ -155,6 +155,66 @@ function Invoke-GhApi {
     return $result.StdOut
 }
 
+function Invoke-GitHubRead {
+    # Fetches a URL from GitHub without gh and returns the body as UTF-8 text. No login is
+    # needed to read a gist: anyone with a secret gist's ID can read it. GitHub then allows 60
+    # requests an hour from one address; a token in GH_TOKEN or GITHUB_TOKEN, sent only with
+    # -Api requests, raises that.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [uri] $Uri,
+
+        # A request to the REST API, as opposed to a raw file download.
+        [switch] $Api
+    )
+
+    # Shared caches, such as a company proxy, may otherwise answer from a copy up to a
+    # minute old (GitHub sends Cache-Control: public, max-age=60).
+    $headers = @{ 'Cache-Control' = 'no-cache' }
+    if ($Api) {
+        $headers['Accept'] = 'application/vnd.github+json'
+        $headers['X-GitHub-Api-Version'] = '2022-11-28'
+        $token = @($env:GH_TOKEN, $env:GITHUB_TOKEN) | Where-Object { $_ } | Select-Object -First 1
+        if ($token) {
+            $headers['Authorization'] = "Bearer $token"
+        }
+    }
+
+    Write-Verbose "GET $Uri"
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        $response = Invoke-WebRequest -Uri $Uri -Headers $headers -SkipHttpErrorCheck -ErrorAction Stop
+    }
+    catch {
+        throw "Could not reach GitHub at ${Uri}: $($_.Exception.Message)"
+    }
+
+    $body = [System.Text.UTF8Encoding]::new($false).GetString($response.RawContentStream.ToArray())
+    $status = [int]$response.StatusCode
+    if ($status -eq 200) {
+        return $body
+    }
+
+    $responseHeaders = @{}
+    foreach ($name in 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset') {
+        $values = $null
+        if ($response.Headers.TryGetValue($name, [ref] $values)) {
+            $responseHeaders[$name] = @($values)[0]
+        }
+    }
+    if (($status -in @(403, 429)) -and ($responseHeaders['X-RateLimit-Remaining'] -eq '0')) {
+        $resetAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$responseHeaders['X-RateLimit-Reset']).LocalDateTime
+        throw "GitHub's limit of $($responseHeaders['X-RateLimit-Limit']) requests an hour from this address is used up until $($resetAt.ToString('t')). Wait until then, or set GH_TOKEN to a GitHub token to raise the limit."
+    }
+    if ($status -eq 404) {
+        throw "GitHub has nothing at $Uri (HTTP 404). Check that $($script:GistIdVariable) names an existing gist."
+    }
+    $detail = try { ($body | ConvertFrom-Json).message } catch { $body.Trim() }
+    throw "GitHub answered $Uri with HTTP ${status}: $detail"
+}
+
 function Find-Program {
     # Returns the full path of a program on PATH, or $null.
     [CmdletBinding()]
@@ -271,16 +331,19 @@ function Write-SystemClipboard {
     }
 }
 
-function Get-GistFile {
-    # Fetches the gist and returns its one file: an object with filename, content,
-    # truncated and raw_url properties, as the GitHub REST API describes it.
+function Select-GistFile {
+    # Takes a gist as the GitHub REST API returns it and returns its one file: an object
+    # with filename, content, truncated and raw_url properties.
     [CmdletBinding()]
     param(
+        [Parameter(Mandatory)]
+        [string] $Json,
+
         [Parameter(Mandatory)]
         [string] $GistId
     )
 
-    $gist = Invoke-GhApi -Endpoint "gists/$GistId" | ConvertFrom-Json
+    $gist = $Json | ConvertFrom-Json
     # Plain loops rather than 'ForEach-Object <member>', which honours -WhatIf from
     # Set-GistClipboard and would then return nothing.
     $files = @(foreach ($property in $gist.files.PSObject.Properties) { $property.Value })
@@ -349,7 +412,7 @@ function Set-GistClipboard {
             throw 'There is no text to post: it is empty or blank, and GitHub does not accept a blank gist file.'
         }
 
-        $file = Get-GistFile -GistId $gistId
+        $file = Select-GistFile -GistId $gistId -Json (Invoke-GhApi -Endpoint "gists/$gistId")
         if (-not $PSCmdlet.ShouldProcess("gist $gistId, file $($file.filename)", "Replace contents with $($text.Length) characters")) {
             return
         }
@@ -368,6 +431,10 @@ function Get-GistClipboard {
     .DESCRIPTION
     Reads the only file in the gist named by the GIST_CLIPBOARD_ID environment variable
     and puts its text on the system clipboard.
+
+    It reads straight from GitHub over HTTPS, so it needs neither the GitHub CLI (gh) nor a
+    login: anyone with a secret gist's ID can read it. GitHub allows 60 such requests an
+    hour from one address; set GH_TOKEN or GITHUB_TOKEN to a GitHub token to raise that.
 
     On Linux this needs a graphical session and xclip (X11) or wl-clipboard (Wayland); on
     macOS it uses pbcopy, and on Windows the Windows clipboard.
@@ -394,13 +461,15 @@ function Get-GistClipboard {
     )
 
     $gistId = Get-GistClipboardId
-    $file = Get-GistFile -GistId $gistId
+    # GIST_CLIPBOARD_API_URL points the tests at a local server.
+    $apiUrl = if ($env:GIST_CLIPBOARD_API_URL) { $env:GIST_CLIPBOARD_API_URL.TrimEnd('/') } else { 'https://api.github.com' }
+    $file = Select-GistFile -GistId $gistId -Json (Invoke-GitHubRead -Api -Uri "$apiUrl/gists/$gistId")
 
     # The API returns at most 1 MB of a file's content and flags the rest as truncated;
     # the full text is at the file's raw URL.
     if ($file.truncated) {
         Write-Verbose "Gist file $($file.filename) is truncated in the API response; fetching $($file.raw_url)"
-        $text = Invoke-GhApi -Endpoint $file.raw_url
+        $text = Invoke-GitHubRead -Uri $file.raw_url
     }
     else {
         $text = $file.content

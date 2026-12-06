@@ -11,10 +11,14 @@ It runs on macOS, Windows and Linux.
 ## Requirements
 
 - PowerShell 7.
-- The GitHub CLI, [`gh`](https://cli.github.com), logged in with `gh auth login`. The
-  module makes every GitHub request through `gh`, so it stores no token of its own.
-  The login needs the `gist` scope, which `gh auth login` grants by default: check with
-  `gh auth status`, add it with `gh auth refresh -s gist`.
+- To post (`Set-GistClipboard`, `gcopy`): the GitHub CLI, [`gh`](https://cli.github.com),
+  logged in with `gh auth login`. Posting goes through `gh`, so the module stores no
+  token of its own. The login needs the `gist` scope, which `gh auth login` grants by
+  default: check with `gh auth status`, add it with `gh auth refresh -s gist`.
+- To read (`Get-GistClipboard`, `gpaste`): neither `gh` nor a login, only HTTPS access
+  to `api.github.com`, plus `gist.githubusercontent.com` for files over 1 MB. Anyone
+  with a secret gist's ID can read it. GitHub allows 60 such reads an hour from one
+  address; to raise that, set `GH_TOKEN` (or `GITHUB_TOKEN`) to a GitHub token.
 - On Linux, a graphical session with `xclip` (X11) or `wl-clipboard` (Wayland). On
   macOS the module uses the built-in `pbcopy` and `pbpaste`, and on Windows the Windows
   clipboard, so they need nothing extra.
@@ -113,5 +117,7 @@ zsh -n src/zsh/gist-clipboard.zsh
 ```
 
 Most tests replace the clipboard and GitHub with mocks. The rest run real processes
-against stand-in shell scripts: the `gh` ones are skipped on Windows, and the
-clipboard and zsh ones run only on Linux.
+against stand-in shell scripts, or real HTTP requests against a local stand-in for
+GitHub, which the `GIST_CLIPBOARD_API_URL` environment variable points
+`Get-GistClipboard` at. Those are skipped on Windows, and the clipboard and zsh ones run
+only on Linux.

@@ -5,16 +5,20 @@ param()
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '../GistClipboard/GistClipboard.psd1') -Force
     $savedEnvironment = @{}
-    foreach ($name in 'GIST_CLIPBOARD_ID', 'PATH', 'DISPLAY', 'WAYLAND_DISPLAY') {
+    foreach ($name in 'GIST_CLIPBOARD_ID', 'GIST_CLIPBOARD_API_URL', 'GH_TOKEN', 'GITHUB_TOKEN', 'PATH', 'DISPLAY', 'WAYLAND_DISPLAY') {
         $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
     }
+    $env:GIST_CLIPBOARD_API_URL = $null
+    $env:GH_TOKEN = $null
+    $env:GITHUB_TOKEN = $null
 
-    # Builds the JSON that 'gh api gists/<id>' returns, reduced to the fields the module reads.
+    # Builds the JSON that GitHub returns for GET /gists/<id>, reduced to the fields the module reads.
     function ConvertTo-GistJson {
         param(
             [Parameter(Mandatory)]
             [System.Collections.IDictionary] $Files,
-            [switch] $Truncated
+            [switch] $Truncated,
+            [string] $RawUrlBase = 'https://gist.githubusercontent.com'
         )
         $fileObjects = [ordered]@{}
         foreach ($name in $Files.Keys) {
@@ -22,11 +26,144 @@ BeforeAll {
                 filename  = $name
                 content   = $Files[$name]
                 truncated = [bool]$Truncated
-                raw_url   = "https://gist.githubusercontent.com/someone/abc123/raw/0123/$name"
+                raw_url   = "$RawUrlBase/someone/abc123/raw/0123/$name"
             }
         }
         [ordered]@{ id = 'abc123'; files = $fileObjects } | ConvertTo-Json -Depth 5
     }
+
+    # A local HTTP server that stands in for GitHub: each path answers with a canned response,
+    # and every request is recorded. It serves from .NET thread-pool threads, so it also
+    # answers PowerShell processes started by the tests.
+    if (-not ('GistClipboardTests.FakeGitHub' -as [type])) {
+        Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace GistClipboardTests
+{
+    public sealed class FakeRequest
+    {
+        private readonly Dictionary<string, string> _headers;
+
+        public FakeRequest(string path, Dictionary<string, string> headers)
+        {
+            Path = path;
+            _headers = headers;
+        }
+
+        public string Path { get; private set; }
+
+        public string GetHeader(string name)
+        {
+            string value;
+            return _headers.TryGetValue(name, out value) ? value : null;
+        }
+    }
+
+    public sealed class FakeGitHub : IDisposable
+    {
+        private sealed class Route
+        {
+            public int Status;
+            public byte[] Body;
+            public string ContentType;
+            public IDictionary Headers;
+        }
+
+        private readonly HttpListener _listener = new HttpListener();
+        private readonly ConcurrentDictionary<string, Route> _routes = new ConcurrentDictionary<string, Route>();
+        private readonly ConcurrentQueue<FakeRequest> _requests = new ConcurrentQueue<FakeRequest>();
+
+        public FakeGitHub()
+        {
+            BaseUrl = "http://127.0.0.1:" + FreePort();
+            _listener.Prefixes.Add(BaseUrl + "/");
+            _listener.Start();
+            _listener.BeginGetContext(OnRequest, null);
+        }
+
+        public string BaseUrl { get; private set; }
+
+        public FakeRequest[] Requests { get { return _requests.ToArray(); } }
+
+        // A port nothing listens on at the moment.
+        public static int FreePort()
+        {
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            return port;
+        }
+
+        public void SetRoute(string path, int status, string body, string contentType, IDictionary headers)
+        {
+            _routes[path] = new Route { Status = status, Body = new UTF8Encoding(false).GetBytes(body), ContentType = contentType, Headers = headers };
+        }
+
+        public void Reset()
+        {
+            _routes.Clear();
+            FakeRequest ignored;
+            while (_requests.TryDequeue(out ignored)) { }
+        }
+
+        private void OnRequest(IAsyncResult result)
+        {
+            HttpListenerContext context;
+            try
+            {
+                context = _listener.EndGetContext(result);
+                _listener.BeginGetContext(OnRequest, null);
+            }
+            catch (Exception)
+            {
+                return; // the server was disposed
+            }
+
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string name in context.Request.Headers.AllKeys)
+            {
+                headers[name] = context.Request.Headers[name];
+            }
+            string path = context.Request.Url.AbsolutePath;
+            _requests.Enqueue(new FakeRequest(path, headers));
+
+            Route route;
+            if (!_routes.TryGetValue(path, out route))
+            {
+                route = new Route { Status = 404, Body = Encoding.UTF8.GetBytes("{\"message\":\"Not Found\"}"), ContentType = "application/json; charset=utf-8" };
+            }
+            HttpListenerResponse response = context.Response;
+            response.StatusCode = route.Status;
+            response.ContentType = route.ContentType;
+            if (route.Headers != null)
+            {
+                foreach (DictionaryEntry entry in route.Headers)
+                {
+                    response.Headers[entry.Key.ToString()] = entry.Value.ToString();
+                }
+            }
+            response.ContentLength64 = route.Body.Length;
+            response.OutputStream.Write(route.Body, 0, route.Body.Length);
+            response.Close();
+        }
+
+        public void Dispose()
+        {
+            _listener.Close();
+        }
+    }
+}
+'@
+    }
+    $jsonType = 'application/json; charset=utf-8'
 
     # Writes an executable bash script that stands in for a real program.
     function New-FakeProgram {
@@ -174,16 +311,36 @@ Describe 'Set-GistClipboard' {
 Describe 'Get-GistClipboard' {
     BeforeEach {
         $env:GIST_CLIPBOARD_ID = 'abc123'
+        $env:GIST_CLIPBOARD_API_URL = $null
         $clipboard = @{ Text = 'stale clipboard text' }
         Mock -ModuleName GistClipboard Write-SystemClipboard { $clipboard.Text = $Text }
-        Mock -ModuleName GistClipboard Invoke-GhApi { ConvertTo-GistJson -Files @{ 'clipboard.txt' = $sampleText } }
+        Mock -ModuleName GistClipboard Invoke-GitHubRead { ConvertTo-GistJson -Files @{ 'clipboard.txt' = $sampleText } }
+        Mock -ModuleName GistClipboard Invoke-GhApi { throw 'Get-GistClipboard must not use gh' }
     }
 
     It 'puts the gist text on the clipboard, unchanged, and outputs nothing' {
         Get-GistClipboard | Should -BeNullOrEmpty
 
         $clipboard.Text | Should -BeExactly $sampleText
-        Should -Invoke Invoke-GhApi -ModuleName GistClipboard -Times 1 -Exactly -ParameterFilter { $Endpoint -eq 'gists/abc123' }
+    }
+
+    It 'reads the gist from the GitHub API directly, without gh' {
+        Get-GistClipboard
+
+        Should -Invoke Invoke-GitHubRead -ModuleName GistClipboard -Times 1 -Exactly -ParameterFilter {
+            $Api -and "$Uri" -eq 'https://api.github.com/gists/abc123'
+        }
+        Should -Invoke Invoke-GhApi -ModuleName GistClipboard -Times 0
+    }
+
+    It 'reads from GIST_CLIPBOARD_API_URL when it is set' {
+        $env:GIST_CLIPBOARD_API_URL = 'http://127.0.0.1:9/'
+
+        Get-GistClipboard
+
+        Should -Invoke Invoke-GitHubRead -ModuleName GistClipboard -Times 1 -Exactly -ParameterFilter {
+            "$Uri" -eq 'http://127.0.0.1:9/gists/abc123'
+        }
     }
 
     It 'also outputs the text with -PassThru' {
@@ -192,11 +349,11 @@ Describe 'Get-GistClipboard' {
     }
 
     It 'fetches the raw URL when the API truncated the file' {
-        Mock -ModuleName GistClipboard Invoke-GhApi {
+        Mock -ModuleName GistClipboard Invoke-GitHubRead {
             ConvertTo-GistJson -Files @{ 'big.txt' = 'first megabyte only' } -Truncated
-        } -ParameterFilter { $Endpoint -eq 'gists/abc123' }
-        Mock -ModuleName GistClipboard Invoke-GhApi { 'the whole file' } -ParameterFilter {
-            $Endpoint -eq 'https://gist.githubusercontent.com/someone/abc123/raw/0123/big.txt'
+        } -ParameterFilter { "$Uri" -eq 'https://api.github.com/gists/abc123' }
+        Mock -ModuleName GistClipboard Invoke-GitHubRead { 'the whole file' } -ParameterFilter {
+            -not $Api -and "$Uri" -eq 'https://gist.githubusercontent.com/someone/abc123/raw/0123/big.txt'
         }
 
         Get-GistClipboard
@@ -222,10 +379,140 @@ Describe 'Get-GistClipboard' {
     }
 
     It 'refuses a gist with more than one file and leaves the clipboard alone' {
-        Mock -ModuleName GistClipboard Invoke-GhApi { ConvertTo-GistJson -Files ([ordered]@{ 'a.txt' = 'a'; 'b.txt' = 'b' }) }
+        Mock -ModuleName GistClipboard Invoke-GitHubRead { ConvertTo-GistJson -Files ([ordered]@{ 'a.txt' = 'a'; 'b.txt' = 'b' }) }
 
         { Get-GistClipboard } | Should -Throw '*exactly one file*'
         Should -Invoke Write-SystemClipboard -ModuleName GistClipboard -Times 0
+    }
+}
+
+# Real HTTP requests to the local stand-in for GitHub.
+Describe 'Invoke-GitHubRead' -Skip:$IsWindows {
+    BeforeAll {
+        $server = [GistClipboardTests.FakeGitHub]::new()
+
+        function Invoke-Read {
+            param([string] $Path, [switch] $Api)
+            InModuleScope GistClipboard -Parameters @{ Uri = "$($server.BaseUrl)$Path"; Api = [bool]$Api } {
+                Invoke-GitHubRead -Uri $Uri -Api:$Api
+            }
+        }
+    }
+
+    AfterAll {
+        $server.Dispose()
+    }
+
+    BeforeEach {
+        $server.Reset()
+        $env:GH_TOKEN = $null
+        $env:GITHUB_TOKEN = $null
+    }
+
+    It 'returns the body as UTF-8, unchanged, even without a charset' {
+        $server.SetRoute('/raw/clipboard.txt', 200, $sampleText, 'text/plain', $null)
+
+        Invoke-Read '/raw/clipboard.txt' | Should -BeExactly $sampleText
+    }
+
+    It 'sends the API headers, and asks caches to check with GitHub' {
+        $server.SetRoute('/gists/abc123', 200, '{}', $jsonType, $null)
+
+        $null = Invoke-Read '/gists/abc123' -Api
+
+        $request = $server.Requests[0]
+        $request.GetHeader('Accept') | Should -Be 'application/vnd.github+json'
+        $request.GetHeader('X-GitHub-Api-Version') | Should -Be '2022-11-28'
+        $request.GetHeader('Cache-Control') | Should -Be 'no-cache'
+        $request.GetHeader('Authorization') | Should -BeNullOrEmpty
+    }
+
+    It 'sends the token in <Variable> with API requests, but not with raw downloads' -TestCases @(
+        @{ Variable = 'GH_TOKEN' }
+        @{ Variable = 'GITHUB_TOKEN' }
+    ) {
+        [Environment]::SetEnvironmentVariable($Variable, 'test-token')
+        $server.SetRoute('/gists/abc123', 200, '{}', $jsonType, $null)
+        $server.SetRoute('/raw/clipboard.txt', 200, 'text', 'text/plain', $null)
+
+        $null = Invoke-Read '/gists/abc123' -Api
+        $null = Invoke-Read '/raw/clipboard.txt'
+
+        $server.Requests[0].GetHeader('Authorization') | Should -Be 'Bearer test-token'
+        $server.Requests[1].GetHeader('Authorization') | Should -BeNullOrEmpty
+        $server.Requests[1].GetHeader('Cache-Control') | Should -Be 'no-cache'
+    }
+
+    It 'prefers GH_TOKEN to GITHUB_TOKEN, as gh does' {
+        $env:GH_TOKEN = 'gh-token'
+        $env:GITHUB_TOKEN = 'github-token'
+        $server.SetRoute('/gists/abc123', 200, '{}', $jsonType, $null)
+
+        $null = Invoke-Read '/gists/abc123' -Api
+
+        $server.Requests[0].GetHeader('Authorization') | Should -Be 'Bearer gh-token'
+    }
+
+    It 'says the gist does not exist on HTTP 404' {
+        { Invoke-Read '/gists/abc123' -Api } |
+            Should -Throw '*GitHub has nothing at http://127.0.0.1:*/gists/abc123 (HTTP 404). Check that GIST_CLIPBOARD_ID*'
+    }
+
+    It 'says when the hourly limit is used up, and how to raise it' {
+        $reset = [DateTimeOffset]::UtcNow.AddMinutes(20).ToUnixTimeSeconds()
+        $server.SetRoute('/gists/abc123', 403, '{"message":"API rate limit exceeded"}', $jsonType, @{
+                'X-RateLimit-Limit'     = '60'
+                'X-RateLimit-Remaining' = '0'
+                'X-RateLimit-Reset'     = "$reset"
+            })
+
+        { Invoke-Read '/gists/abc123' -Api } |
+            Should -Throw "*limit of 60 requests an hour from this address is used up until*set GH_TOKEN*"
+    }
+
+    It 'passes on GitHub''s message for other errors' {
+        $server.SetRoute('/gists/abc123', 401, '{"message":"Bad credentials"}', $jsonType, $null)
+
+        { Invoke-Read '/gists/abc123' -Api } | Should -Throw '*answered http://127.0.0.1:*/gists/abc123 with HTTP 401: Bad credentials'
+    }
+
+    It 'says when GitHub cannot be reached' {
+        $closedPort = [GistClipboardTests.FakeGitHub]::FreePort()
+
+        { InModuleScope GistClipboard -Parameters @{ Uri = "http://127.0.0.1:$closedPort/gists/abc123" } { Invoke-GitHubRead -Uri $Uri -Api } } |
+            Should -Throw '*Could not reach GitHub at http://127.0.0.1:*'
+    }
+
+    Context 'Get-GistClipboard on a machine without gh' {
+        BeforeEach {
+            $env:GIST_CLIPBOARD_ID = 'abc123'
+            $env:GIST_CLIPBOARD_API_URL = $server.BaseUrl
+            $env:PATH = Join-Path $TestDrive 'no-gh'
+            $clipboard = @{ Text = 'stale clipboard text' }
+            Mock -ModuleName GistClipboard Write-SystemClipboard { $clipboard.Text = $Text }
+        }
+
+        AfterEach {
+            $env:PATH = $savedEnvironment['PATH']
+            $env:GIST_CLIPBOARD_API_URL = $null
+        }
+
+        It 'copies the gist' {
+            $server.SetRoute('/gists/abc123', 200, (ConvertTo-GistJson -Files @{ 'clipboard.txt' = $sampleText }), $jsonType, $null)
+
+            Get-GistClipboard -PassThru | Should -BeExactly $sampleText
+            $clipboard.Text | Should -BeExactly $sampleText
+        }
+
+        It 'copies all of a file the API truncated, from its raw URL' {
+            $full = ("line of text `u{1F389}`n" * 50000)
+            $server.SetRoute('/gists/abc123', 200, (ConvertTo-GistJson -Files @{ 'clipboard.txt' = 'first megabyte only' } -Truncated -RawUrlBase $server.BaseUrl), $jsonType, $null)
+            $server.SetRoute('/someone/abc123/raw/0123/clipboard.txt', 200, $full, 'text/plain; charset=utf-8', $null)
+
+            Get-GistClipboard -PassThru | Should -BeExactly $full
+            $clipboard.Text | Should -BeExactly $full
+            $server.Requests.Path | Should -Be @('/gists/abc123', '/someone/abc123/raw/0123/clipboard.txt')
+        }
     }
 }
 
@@ -439,7 +726,7 @@ Describe 'zsh commands' -Skip:(-not $IsLinux -or -not (Get-Command zsh -ErrorAct
         $wrapper = (Resolve-Path (Join-Path $PSScriptRoot '../../zsh/gist-clipboard.zsh')).Path
         $zshBin = Join-Path $TestDrive 'zsh-bin'
         New-FakeProgram -Path (Join-Path $zshBin 'gh') -Lines @(
-            'if [ -n "$FAKE_GH_FAIL" ]; then /bin/cat > /dev/null; echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi'
+            'echo "$*" >> "$FAKE_GH_LOG"'
             'case "$*" in'
             '  *PATCH*) /bin/cat > "$FAKE_GIST_PATCH" ;;'
             '  *) /bin/cat "$FAKE_GIST_JSON" ;;'
@@ -448,12 +735,16 @@ Describe 'zsh commands' -Skip:(-not $IsLinux -or -not (Get-Command zsh -ErrorAct
         New-FakeProgram -Path (Join-Path $zshBin 'xclip') -Lines $fakeClipboard
         $env:FAKE_GIST_JSON = Join-Path $TestDrive 'gist.json'
         $env:FAKE_GIST_PATCH = Join-Path $TestDrive 'patch.json'
+        $env:FAKE_GH_LOG = Join-Path $TestDrive 'gh-calls.txt'
         $env:FAKE_CLIP_ARGS_FILE = Join-Path $TestDrive 'zsh-clip-args.txt'
         $env:FAKE_CLIP_STORE = Join-Path $TestDrive 'zsh-clipboard.txt'
         $env:PATH = $zshBin + [IO.Path]::PathSeparator + $savedEnvironment['PATH']
         $env:GIST_CLIPBOARD_ID = 'abc123'
         $env:DISPLAY = ':0'
         $env:WAYLAND_DISPLAY = $null
+        # gcopy posts through the stand-in gh; gpaste reads from the local stand-in for GitHub.
+        $zshServer = [GistClipboardTests.FakeGitHub]::new()
+        $env:GIST_CLIPBOARD_API_URL = $zshServer.BaseUrl
 
         # Runs a zsh command line after sourcing the wrapper. -Terminal runs it inside a
         # pseudo-terminal (util-linux script), where standard output and error are merged.
@@ -480,18 +771,21 @@ Describe 'zsh commands' -Skip:(-not $IsLinux -or -not (Get-Command zsh -ErrorAct
     }
 
     AfterAll {
-        foreach ($name in 'FAKE_GIST_JSON', 'FAKE_GIST_PATCH', 'FAKE_CLIP_ARGS_FILE', 'FAKE_CLIP_STORE', 'FAKE_GH_FAIL') {
+        $zshServer.Dispose()
+        foreach ($name in 'FAKE_GIST_JSON', 'FAKE_GIST_PATCH', 'FAKE_GH_LOG', 'FAKE_CLIP_ARGS_FILE', 'FAKE_CLIP_STORE') {
             [Environment]::SetEnvironmentVariable($name, $null)
         }
-        foreach ($name in 'GIST_CLIPBOARD_ID', 'PATH', 'DISPLAY', 'WAYLAND_DISPLAY') {
+        foreach ($name in 'GIST_CLIPBOARD_ID', 'GIST_CLIPBOARD_API_URL', 'PATH', 'DISPLAY', 'WAYLAND_DISPLAY') {
             [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
         }
     }
 
     BeforeEach {
-        $env:FAKE_GH_FAIL = $null
-        ConvertTo-GistJson -Files @{ 'clipboard.txt' = $sampleText } | Set-Content -Path $env:FAKE_GIST_JSON
-        Remove-Item -Path $env:FAKE_GIST_PATCH -ErrorAction SilentlyContinue
+        $gistJson = ConvertTo-GistJson -Files @{ 'clipboard.txt' = $sampleText }
+        Set-Content -Path $env:FAKE_GIST_JSON -Value $gistJson
+        $zshServer.Reset()
+        $zshServer.SetRoute('/gists/abc123', 200, $gistJson, $jsonType, $null)
+        Remove-Item -Path $env:FAKE_GIST_PATCH, $env:FAKE_GH_LOG -ErrorAction SilentlyContinue
         Set-Content -Path $env:FAKE_CLIP_STORE -Value 'from the clipboard' -NoNewline
     }
 
@@ -528,13 +822,14 @@ Describe 'zsh commands' -Skip:(-not $IsLinux -or -not (Get-Command zsh -ErrorAct
         $env:FAKE_GIST_PATCH | Should -Not -Exist
     }
 
-    It 'gpaste copies the gist to the clipboard and, when piped, prints it exactly' {
+    It 'gpaste copies the gist to the clipboard and, when piped, prints it exactly, without gh' {
         $result = Invoke-Zsh -Command 'gpaste'
 
         $result.ExitCode | Should -Be 0
         $result.StdOut | Should -BeExactly $sampleText
         $result.StdErr | Should -BeNullOrEmpty
         Get-Content -Raw $env:FAKE_CLIP_STORE | Should -BeExactly $sampleText
+        $env:FAKE_GH_LOG | Should -Not -Exist
     }
 
     It 'gpaste in a terminal copies the gist without printing it' {
@@ -562,12 +857,12 @@ Describe 'zsh commands' -Skip:(-not $IsLinux -or -not (Get-Command zsh -ErrorAct
     }
 
     It 'reports a GitHub failure on one line and exits 1' {
-        $env:FAKE_GH_FAIL = '1'
+        $zshServer.Reset()
 
         $result = Invoke-Zsh -Command 'gpaste'
 
         $result.ExitCode | Should -Be 1
-        $result.StdErr.Trim() | Should -BeLike 'gist-clipboard: gh api --method GET gists/abc123 failed with exit code 1: gh: Not Found (HTTP 404)*'
+        $result.StdErr.Trim() | Should -BeLike 'gist-clipboard: GitHub has nothing at http://127.0.0.1:*/gists/abc123 (HTTP 404).*'
         @($result.StdErr.Trim() -split "`n") | Should -HaveCount 1
     }
 

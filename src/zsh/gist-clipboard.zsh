@@ -18,8 +18,9 @@
 # Where there is no clipboard (Linux without DISPLAY or WAYLAND_DISPLAY, as over SSH),
 # gpaste prints the text instead, and gcopy needs the text piped in or as arguments.
 #
-# Needs PowerShell 7 (pwsh) and the GitHub CLI (gh), logged in. To use the module from
-# another folder, set GIST_CLIPBOARD_MODULE to it.
+# Needs PowerShell 7 (pwsh). gcopy also needs the GitHub CLI (gh), logged in; gpaste
+# reads the gist straight from GitHub and needs neither. To use the module from another
+# folder, set GIST_CLIPBOARD_MODULE to it.
 
 typeset -g _GIST_CLIPBOARD_DEFAULT_MODULE=${${(%):-%x}:A:h:h}/PowerShell/GistClipboard
 
