@@ -31,3 +31,6 @@ venv/
 
 # Local AI agent settings
 .claude/settings.local.json
+
+# NTM session runtime state (pids, locks, logs, rate limits)
+.ntm/
